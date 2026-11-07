@@ -1,110 +1,103 @@
 package bootstrap
 
 import (
-	"os"
-	"sync/atomic"
-	"syscall"
+	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"message-bus/internal/global"
+	"message-bus/pkg/logger"
 )
 
-func Test_runCleanup_recoversPanic(t *testing.T) {
-	// panic 的清理函数应被隔离：runCleanup 返回 false，且不让测试进程崩溃
-	ok := runCleanup(0, func() { panic("boom") })
-	assert.False(t, ok, "panic 的清理应判为失败")
-
-	// 正常清理返回 true
-	ok = runCleanup(1, func() {})
-	assert.True(t, ok)
+// setConf 临时覆写全局配置键并在测试结束后还原，供装配函数读取。
+func setConf(t *testing.T, key string, val any) {
+	t.Helper()
+	old := global.AppConf.Get(key)
+	global.AppConf.Set(key, val)
+	t.Cleanup(func() { global.AppConf.Set(key, old) })
 }
 
-func Test_cleanupWithTimeout_continuesAfterPanic(t *testing.T) {
-	var ran int32
-	code := cleanupWithTimeout(time.Second,
-		func() { panic("first fails") },
-		nil, // nil 应被跳过
-		func() { atomic.AddInt32(&ran, 1) },
-	)
-	assert.Equal(t, 1, code, "存在失败清理时整体退出码应为 1")
-	assert.Equal(t, int32(1), atomic.LoadInt32(&ran), "panic 不应中断后续清理执行")
+func TestMustInitLog_stdPath_idempotentClose(t *testing.T) {
+	setConf(t, "log.type", "std")
+	setConf(t, "log.path", "test.log")
+	setConf(t, "log.level", "info")
+
+	closeFn := MustInitLog()
+	require.NotNil(t, closeFn)
+
+	// 幂等：重复调用返回首次结果，且不重复关底层 writer（std 实例 Close 为空操作，可安全调用）
+	assert.NoError(t, closeFn(context.Background()))
+	assert.NoError(t, closeFn(context.Background()))
 }
 
-func Test_cleanupWithTimeout_allSuccess(t *testing.T) {
-	code := cleanupWithTimeout(time.Second, func() {}, func() {})
-	assert.Equal(t, 0, code)
+func TestMustInitLog_filePath_createsDirAndCloses(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "logs", "app.log")
+	setConf(t, "log.type", mediumFile)
+	setConf(t, "log.path", name)
+	setConf(t, "log.level", "info")
+
+	closeFn := MustInitLog()
+	// rotatelogs 不自动建目录，装配层须先建
+	assert.DirExists(t, filepath.Dir(name))
+
+	// 切割文件名带日期且首次写入才落盘：经全局实例写一条，再验证产物存在
+	logger.L().Info("file logger probe")
+	require.FileExists(t, filepath.Join(filepath.Dir(name), "app-"+time.Now().Format("2006-01-02")+".log"))
+
+	// 文件实例 Close 会 Sync+关 writer；此处真实调用一次覆盖错误返回路径
+	assert.NoError(t, closeFn(context.Background()))
 }
 
-func Test_cleanupWithTimeout_returnsQuicklyOnSuccess(t *testing.T) {
-	var doneFlag int32
-	code := cleanupWithTimeout(time.Second, func() { atomic.StoreInt32(&doneFlag, 1) })
-	assert.Equal(t, 0, code)
-	assert.Equal(t, int32(1), atomic.LoadInt32(&doneFlag))
+func TestMustInitLog_panicsWithoutLogPath(t *testing.T) {
+	setConf(t, "log.type", mediumFile)
+	setConf(t, "log.path", "")
+	assert.Panics(t, func() { MustInitLog() })
 }
 
-func Test_cleanupWithTimeout_forcesExitOnHang(t *testing.T) {
-	// 清理函数阻塞远超时限，应在超时后返回 1，而不是永久等待
-	blocked := make(chan struct{})
-	defer close(blocked) // 放行 hang 住的 goroutine，避免测试结束后泄漏
-	hanging := func() { <-blocked }
-
-	start := time.Now()
-	code := cleanupWithTimeout(50*time.Millisecond, hanging)
-	elapsed := time.Since(start)
-
-	assert.Equal(t, 1, code, "超时应返回非 0 退出码")
-	assert.Less(t, elapsed, 1*time.Second, "应在时限附近返回，而非等待清理完成")
+func TestHeartbeat_disabled(t *testing.T) {
+	// 关闭开关：立即返回、不启动 goroutine
+	Heartbeat(false, time.Second)
 }
 
-func Test_waitForSignal_gracefulPath(t *testing.T) {
-	quit := make(chan os.Signal, 1)
-	var exitCalled int32
-	forceExit := func(int) { atomic.StoreInt32(&exitCalled, 1) }
-
-	// 预投首个信号（正常关闭），二次信号不触发
-	quit <- syscall.SIGTERM
-
-	var cleaned int32
-	code := waitForSignal(quit, time.Second, forceExit, func() { atomic.StoreInt32(&cleaned, 1) })
-
-	assert.Equal(t, 0, code, "清理成功应为退出码 0")
-	assert.Equal(t, int32(1), atomic.LoadInt32(&cleaned), "清理函数应被执行")
-	assert.Equal(t, int32(0), atomic.LoadInt32(&exitCalled), "正常路径不应触发强制退出")
+func TestHeartbeat_nonPositiveInterval_warnsAndSkips(t *testing.T) {
+	// 非正值跳过并告警（不回退默认），不应留下运行中的心跳 goroutine
+	Heartbeat(true, 0)
+	Heartbeat(true, -time.Second)
 }
 
-func Test_waitForSignal_secondSignalForcesExit(t *testing.T) {
-	quit := make(chan os.Signal, 1)
-	forced := make(chan int, 1)
-	forceExit := func(code int) { forced <- code }
-
-	blocked := make(chan struct{})
-	quit <- syscall.SIGINT // 首个信号（正常投递，触发清理编排）
-
-	// 清理 hang 住期间，由另一 goroutine 并发投递二次信号，看门狗应抢先强退
+func TestHeartbeat_positiveInterval_runsAndLogs(t *testing.T) {
+	// 1s 间隔至少触发一次采样；SysStatInfo 依赖 gopsutil 真实采集，仅验证不 panic
+	done := make(chan struct{})
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		quit <- syscall.SIGINT
+		defer close(done)
+		Heartbeat(true, time.Second)
+		time.Sleep(1200 * time.Millisecond)
 	}()
-
-	done := make(chan int, 1)
-	go func() {
-		done <- waitForSignal(quit, 5*time.Second, forceExit, func() { <-blocked })
-	}()
-
 	select {
-	case got := <-forced:
-		assert.Equal(t, 1, got, "二次信号应触发 forceExit(1)")
-	case <-time.After(2 * time.Second):
-		t.Fatal("二次信号未触发强制退出")
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Heartbeat 采样 goroutine 阻塞未返回（本测试仅等待其启动窗口）")
 	}
+}
 
-	close(blocked) // 释放 hang 住的清理，使 waitForSignal 正常返回，避免 goroutine 泄漏
-	select {
-	case code := <-done:
-		require.True(t, code == 0 || code == 1)
-	case <-time.After(2 * time.Second):
-		t.Fatal("waitForSignal 未在清理放行后返回")
-	}
+func TestShutdownTimeout(t *testing.T) {
+	// 缺省与非法值回退 30s
+	setConf(t, "shutdown_timeout", nil)
+	assert.Equal(t, 30*time.Second, shutdownTimeout())
+	setConf(t, "shutdown_timeout", 0)
+	assert.Equal(t, 30*time.Second, shutdownTimeout())
+	setConf(t, "shutdown_timeout", -5)
+	assert.Equal(t, 30*time.Second, shutdownTimeout())
+
+	setConf(t, "shutdown_timeout", 7)
+	assert.Equal(t, 7*time.Second, shutdownTimeout())
+}
+
+func TestLogPanic(t *testing.T) {
+	// 结构化记录 panic：只要不二次 panic 即通过（输出由 logger 全局实例承载）
+	logPanic("test", "boom")
 }

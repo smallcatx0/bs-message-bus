@@ -1,43 +1,29 @@
+// Package bootstrap 负责进程级资源装配与生命周期编排：
+// 全局日志装载、心跳采样、退出信号/服务故障等待与命名清理步骤（见 lifecycle.go）。
 package bootstrap
 
-/**
-初始化文件
-*/
 import (
-	"fmt"
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
 	"message-bus/internal/global"
 	"message-bus/pkg/logger"
-	"os"
-	"os/signal"
-	"path/filepath"
-	"syscall"
-	"time"
 )
 
 // 日志写入介质的配置取值（配置语义属于装配层，不放入 pkg/logger）
 const mediumFile = "file"
 
-// shutdownSignals 需要触发优雅关闭的信号集合（跨平台编译安全：
-// Windows 下 SIGHUP/SIGQUIT 有定义但不投递，仅作预留不构错）。
-var shutdownSignals = []os.Signal{
-	syscall.SIGHUP,
-	syscall.SIGINT,
-	syscall.SIGTERM,
-	syscall.SIGQUIT,
-}
-
-// shutdownTimeout 优雅关闭总时限（秒），读配置 shutdown_timeout，
-// 缺省 30s；非正值回退缺省（规范第 8 节：等待必须有显式期限）。
-func shutdownTimeout() time.Duration {
-	sec := global.AppConf.GetInt("shutdown_timeout")
-	if sec <= 0 {
-		sec = 30
-	}
-	return time.Duration(sec) * time.Second
-}
-
-// MustInitLog 初始化日志
-func MustInitLog() func() {
+// MustInitLog 唯一装载全局日志；返回可报告错误的幂等清理函数（吸收自 tank 脚手架）。
+//
+// 决策：清理签名统一 func(context.Context) error（见 lifecycle.go Cleanup），
+// sync.Once 保证幂等——重复调用不重复关 writer，错误只报告首次结果；
+// ctx 当前未使用（Holder.Close 为同步操作），保留形参以契合统一签名。
+func MustInitLog() func(context.Context) error {
 	conf := global.AppConf
 	var err error
 
@@ -66,116 +52,38 @@ func MustInitLog() func() {
 	}
 	// 装载全局实例并登记等级句柄（并发安全由 zap.ReplaceGlobals 保证）
 	logger.SetGlobal(h)
-	return func() {
-		// Holder.Close 内部已先 Sync 再关 writer
-		_ = h.Close()
+
+	// 幂等关闭：Once 包裹 Close 结果，供 WaitingExit 清理步骤安全重复引用
+	var once sync.Once
+	var closeErr error
+	return func(context.Context) error {
+		once.Do(func() { closeErr = h.Close() })
+		return closeErr
 	}
 }
 
-// Heartbeat 心跳状态检测
-func Heartbeat() {
-	defer func() {
-		if r := recover(); r != nil {
-			logger.L().Error("Heartbeat goroutine run panic " + fmt.Sprint(r))
-		}
-	}()
-	if !global.AppConf.GetBool("metrics") {
+// Heartbeat 按开关启动进程级状态采样，不提供关闭句柄，不影响服务退出码：
+// 心跳随进程退出结束，退出窗口内丢日志可接受（吸收自 tank 脚手架的显式参数风格）。
+func Heartbeat(enabled bool, interval time.Duration) {
+	if !enabled {
 		return
 	}
-	dt := global.AppConf.GetInt("metrics_dt")
-	if dt == 0 {
-		dt = 10
+	// 非正值不回退默认而是跳过并告警：配置写了 0/负值说明意图不明，静默兜底会掩盖配置错误
+	if interval <= 0 {
+		logger.L().Warn("心跳间隔非正值，已跳过", zap.Duration("interval", interval))
+		return
 	}
 	go func() {
-		ticker := time.NewTicker(time.Second * time.Duration(dt))
+		// 规范第 5 节：每个 goroutine 必须 recover；心跳 panic 不拖垮进程
+		defer func() {
+			if r := recover(); r != nil {
+				logPanic("heartbeat", r)
+			}
+		}()
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for range ticker.C {
 			logger.SysStatInfo(logger.L())
 		}
 	}()
-}
-
-// WaitingExit 阻塞直到收到终止信号，随后带 panic 隔离与超时兜底地执行清理函数，
-// 返回进程退出码（由调用方交给 os.Exit）：
-//   - 清理全部成功且在时限内 → 0
-//   - 任一清理 panic 或整体超时 → 1
-//   - 清理期间收到二次信号 → 看门狗直接 forceExit(1)
-func WaitingExit(funs ...func()) int {
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, shutdownSignals...)
-	return waitForSignal(quit, shutdownTimeout(), os.Exit, funs...)
-}
-
-// waitForSignal 可测核心：从 quit 收取首个信号后编排清理与强制退出。
-// forceExit 注入以便单测不真正终止进程；真实装配传 os.Exit。
-func waitForSignal(quit chan os.Signal, timeout time.Duration, forceExit func(int), funs ...func()) int {
-	sig := <-quit
-	// 步骤1：记录触发信号，将优雅/快杀的语义判读交给运维，不再硬编码文案
-	logger.L().Info("shutdown signal received: " + sig.String())
-
-	// 步骤2：二次信号看门狗——清理期间再收到信号立即强退，不等 hang 住的清理
-	// done 用于清理正常完成后退出监听，避免 goroutine 泄漏（规范第 5 节）
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logger.L().Error("shutdown watcher panic " + fmt.Sprint(r))
-			}
-		}()
-		select {
-		case s := <-quit:
-			logger.L().Error("second shutdown signal received, forcing exit: " + s.String())
-			_ = logger.L().Sync()
-			forceExit(1)
-		case <-done:
-		}
-	}()
-
-	// 步骤3：带超时与 panic 隔离地执行清理，得到退出码
-	code := cleanupWithTimeout(timeout, funs...)
-
-	// 步骤4：os.Exit 会绕过 main 的 defer 链，退出前显式 Sync 落盘
-	_ = logger.L().Sync()
-	signal.Stop(quit)
-	return code
-}
-
-// cleanupWithTimeout 在独立 goroutine 中顺序执行清理（逐函数 panic 隔离），
-// 超时则放弃等待并返回 1。goroutine 边界是超时机制所需：主流程不等 hang 住的清理。
-func cleanupWithTimeout(timeout time.Duration, funs ...func()) int {
-	done := make(chan int, 1)
-	go func() {
-		code := 0
-		for i, f := range funs {
-			if f == nil {
-				continue
-			}
-			// runCleanup 内部已逐函数 recover，无需外层再兑一层
-			if !runCleanup(i, f) {
-				code = 1
-			}
-		}
-		done <- code
-	}()
-	select {
-	case code := <-done:
-		return code
-	case <-time.After(timeout):
-		logger.L().Error("shutdown cleanup timed out, forcing exit")
-		return 1
-	}
-}
-
-// runCleanup 执行单个清理函数并捕获其 panic，返回是否成功。
-// 命名返回值 + defer recover：panic 时 ok 置 false，不影响后续清理。
-func runCleanup(i int, f func()) (ok bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			ok = false
-			logger.L().Error(fmt.Sprintf("cleanup[%d] panic: %v", i, r))
-		}
-	}()
-	f()
-	return true
 }

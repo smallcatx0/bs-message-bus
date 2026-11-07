@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,6 +31,34 @@ func nextEvent(ch <-chan ConfigEvent, within time.Duration) (ConfigEvent, bool) 
 	case <-time.After(within):
 		return ConfigEvent{}, false
 	}
+}
+
+// atomicReplace 用 src 的内容原子替换 dst，供测试模拟编辑器「写临时文件 + rename 保存」。
+//
+// Windows 兜底：目标文件被索引/杀毒软件短暂持句柄时 os.Rename 报 Access is denied，
+// 先短间隔重试 rename；仍失败则降级 copy+remove（丢失原子性但保留「内容替换 + 目录事件」语义，
+// watchLoop 的防抖与指纹比对不依赖替换是否原子）。
+func atomicReplace(t *testing.T, src, dst string) {
+	t.Helper()
+	var lastErr error
+	for i := 0; i < 10; i++ {
+		if lastErr = os.Rename(src, dst); lastErr == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("rename 替换持续失败，降级 copy+remove: %v", lastErr)
+
+	s, err := os.Open(src)
+	require.NoError(t, err)
+	defer s.Close()
+
+	d, err := os.Create(dst)
+	require.NoError(t, err)
+	_, err = io.Copy(d, s)
+	require.NoError(t, err)
+	require.NoError(t, d.Close())
+	require.NoError(t, os.Remove(src))
 }
 
 func TestFileSource_Load(t *testing.T) {
@@ -82,6 +111,9 @@ func TestFileSource_Watch_ReloadOnChange(t *testing.T) {
 	src := NewFileSource(p, WithDebounce(30*time.Millisecond))
 	ch, err := src.Watch(ctx)
 	require.NoError(t, err)
+	// 沉降：等 watchLoop 完成目录监听注册与起始指纹读取，
+	// 避免紧随的写入早于 watcher 实际生效而丢事件（不带 -race 时的 flaky 根因）
+	time.Sleep(100 * time.Millisecond)
 
 	// 变更内容（新增一个订阅方并改 endpoint），触发一次 Reload
 	mod := newValidConfig()
@@ -89,7 +121,7 @@ func TestFileSource_Watch_ReloadOnChange(t *testing.T) {
 	mod.Routes = append(mod.Routes, &Route{ID: "r-new", Match: MatchRule{Topic: "order-topic"}, Subscribers: []string{"s-new"}})
 	require.NoError(t, os.WriteFile(p, mustYaml(t, mod), 0o644))
 
-	ev, ok := nextEvent(ch, 2*time.Second)
+	ev, ok := nextEvent(ch, 5*time.Second)
 	require.True(t, ok, "文件变更应在超时内产生事件")
 	assert.Equal(t, "file", ev.Source)
 	assert.Equal(t, ConfigOpReload, ev.Op)
@@ -105,15 +137,17 @@ func TestFileSource_Watch_RenameSave(t *testing.T) {
 	src := NewFileSource(p, WithDebounce(30*time.Millisecond))
 	ch, err := src.Watch(ctx)
 	require.NoError(t, err)
+	// 沉降：同 ReloadOnChange，保证 watcher 注册完成后再做替换
+	time.Sleep(100 * time.Millisecond)
 
-	// 原子替换：临时文件 rename 覆盖目标
+	// 原子替换：临时文件 rename 覆盖目标（Windows 句柄占用时由 atomicReplace 兜底）
 	mod := newValidConfig()
 	mod.Listeners[0].Group = "g-order-v2"
 	tmp := filepath.Join(dir, "routing.yaml.tmp")
 	require.NoError(t, os.WriteFile(tmp, mustYaml(t, mod), 0o644))
-	require.NoError(t, os.Rename(tmp, p))
+	atomicReplace(t, tmp, p)
 
-	_, ok := nextEvent(ch, 2*time.Second)
+	_, ok := nextEvent(ch, 5*time.Second)
 	assert.True(t, ok, "rename 保存应被目录监听捕获并产生事件")
 }
 

@@ -6,6 +6,7 @@ package main
 
 import (
 	"os"
+	"time"
 
 	"message-bus/internal/bootstrap"
 	"message-bus/internal/global"
@@ -20,13 +21,16 @@ func main() {
 	// 初始化配置
 	global.MustInitAppConf(global.Param.C)
 
-	// 初始化全局日志（关闭函数交由 WaitingExit 作为清理步骤执行，
-	// 因 os.Exit 会绕过 defer，不能用 defer logSync()）
-	logSync := bootstrap.MustInitLog()
+	// 初始化全局日志（幂等清理函数作为 WaitingExit 的最后一步执行，
+	// 因 os.Exit 会绕过 defer，不能用 defer 关闭）
+	logClose := bootstrap.MustInitLog()
 
-	// 心跳状态检测
-	bootstrap.Heartbeat()
+	// 心跳状态检测（开关与间隔在 cmd 层读配置，bootstrap 保持显式参数）
+	bootstrap.Heartbeat(global.AppConf.GetBool("metrics"),
+		time.Duration(global.AppConf.GetInt("metrics_dt"))*time.Second)
 
-	// 等待退出：收到信号后按 panic 隔离 + 超时兜底执行清理，再按退出码结束
-	os.Exit(bootstrap.WaitingExit(logSync))
+	// 等待退出：信号或服务故障触发，按序执行命名清理步骤（log 最后），
+	// 带 panic 隔离、错误上报与超时兜底，再按退出码结束；
+	// serviceDone 传 nil：尚无常驻服务，M1 生产链路接入后改为传服务 Done() 通道
+	os.Exit(bootstrap.WaitingExit(nil, bootstrap.Cleanup{Name: "log", Stop: logClose}))
 }
