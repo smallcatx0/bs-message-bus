@@ -1,0 +1,63 @@
+// 生产端跨边界契约（蓝本 §6.2/§5.3：proto 单一真源，双 SDK 派生）。
+//
+// 变更约定：本文件是 Go SDK（gRPC stub）、PHP SDK（grpc-gateway 自动生成的
+// HTTP/JSON）与网关三方共享的稳定契约；字段只增不改不删（编号不复用），
+// 修改后须运行 scripts/gen-proto.sh 再生成 pkg/publishpb 并同步两侧 SDK。
+//
+// 契约语义约定（D04-4 拍板，校验在 gateway 侧实现，见 D05+）：
+//   - PublishBatch 单次上限 100 条；
+//   - 单消息 payload 上限 4MB（对齐 RocketMQ 5.x 默认消息体上限）。
+//
+// HTTP 路由（PHP SDK 面向，D04-3 推迟）：Publish→POST /v1/publish、
+// PublishBatch→POST /v1/publish/batch，由 grpc-gateway 依据 google.api.http
+// 注解自动生成。本期（D04）仅交付 Go 消息 + gRPC stub，注解与 *.pb.gw.go
+// 随 gateway 立项（D05）一并引入（届时加 import "google/api/annotations.proto"
+// 及各 rpc 的 option (google.api.http)，不改字段）。
+syntax = "proto3";
+
+package publish.v1;
+
+option go_package = "message-bus/pkg/publishpb;publishpb";
+
+// PublishService 消息发布服务：网关侧唯一实现，Go 走原生 gRPC、PHP 经
+// grpc-gateway HTTP/JSON 反代（google.api.http 注解自动生成，蓝本 §6.2，注解于 D05 引入）。
+service PublishService {
+  // Publish 发布单条消息；msg_id/trace_id 由网关组装 Envelope 时生成（蓝本 §4.1）。
+  rpc Publish (PublishRequest) returns (PublishResponse);
+
+  // PublishBatch 批量发布（上限 100 条，D04-4）；逐条返回，部分失败不整批报错。
+  rpc PublishBatch (PublishBatchRequest) returns (PublishBatchResponse);
+}
+
+// PublishRequest 单条发布请求；Envelope 其余字段（msg_id/kind/timestamp 等）
+// 由网关填充，SDK 不感知（蓝本 §5.3 wire 契约稳定性）。
+message PublishRequest {
+  string topic = 1;
+  string tag = 2;                 // 二级过滤标签，可空
+  string biz_key = 3;             // 业务键，可空
+  map<string, string> headers = 4; // 透传头
+  bytes payload = 5;              // 业务 JSON；protojson 下为 base64，SDK 自动编解（蓝本 §6.3.2）
+}
+
+message PublishResponse {
+  string msg_id = 1;
+  string trace_id = 2;
+}
+
+message PublishBatchRequest {
+  repeated PublishRequest messages = 1;
+}
+
+// PublishBatchResult 逐条结果，顺序与请求一致；failed 时 code/message 为
+// gRPC 标准码映射（部分失败语义，D04-4）。
+message PublishBatchResult {
+  bool success = 1;
+  string msg_id = 2;
+  string trace_id = 3;
+  int32 code = 4;
+  string message = 5;
+}
+
+message PublishBatchResponse {
+  repeated PublishBatchResult results = 1;
+}

@@ -1,0 +1,13 @@
+version: v1
+# buf 生成配置（D04-3）：仅生成 Go 消息与 gRPC stub，*.pb.gw.go 随 gateway 立项 D05 引入。
+# 由 scripts/gen-proto.sh 调用；opt.module 使产物平铺到 pkg/publishpb/（对齐蓝本 §12）。
+# 插件位于 $GOPATH/bin（protoc-gen-go / protoc-gen-go-grpc），脚本负责设置 PATH。
+plugins:
+  - name: go
+    path: protoc-gen-go
+    out: pkg/publishpb
+    opt: module=message-bus/pkg/publishpb
+  - name: go-grpc
+    path: protoc-gen-go-grpc
+    out: pkg/publishpb
+    opt: module=message-bus/pkg/publishpb

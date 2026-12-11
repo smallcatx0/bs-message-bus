@@ -9,3 +9,12 @@
 - [x] ~~V1 蓝本分阶段拆分与首个实施模块立项~~ → 结论：拆分顺序与首个启动模块（阶段 0 = internal/config，D02 已完成并归档 docs/history/）已固化为实施基线，正文见 [docs/分布式消息总线架构设计.md](docs/分布式消息总线架构设计.md) 第 13.1 节。
 - [x] ~~D01 开发流程规范（用户直接发起，未经常规“先入 plan 再升级”流转）~~ → 结论：验收通过，规则已沉淀至 AGENTS.md「文档与进度管理」与项目规范第 10 节，设计文档归档于 docs/history/开发流程规范-design.md。
 - [x] ~~D03 分发与路由（用户直接发起，配置消费侧窄竖切）~~ → 结论：验收通过，dispatcher 路由消费契约（ResolveMQ/ResolveCanal）+ config.RunWatch 热装配落地，归档 docs/history/分发与路由-design.md；熔断/去重/重试/DLQ 等完整分发机制属后续 D0n，启动时另行立项。
+
+### M1 生产链路（D04 窄切分步，按已确认「先 fake 推进」拆解）
+
+- [x] ~~D04 生产链路契约与模型（用户直接发起，M1 窄竖切）~~ → 结论：验收通过，envelope 统一模型（含包内自实现 ULID）+ publish.proto/publishpb 契约生成物入库 + broker Producer 接口/Options/fake 落地，rocketmq.go 因本机依赖阻塞加 `//go:build rocketmq` 隔离待环境启用，归档 docs/history/D04-生产链路契约与模型-design.md。
+- [ ] D05 gateway（接入层）：PublishService 实现（校验/组装 Envelope/转投 producer）+ grpc-gateway HTTP/JSON 反代生成（加回 google.api.http 注解、生成 *.pb.gw.go）+ 健康/指标端点。启动时另立设计文档。
+- [ ] D06 Go SDK（pkg/sdk）：原生 gRPC 封装 PublishService（超时/重试/连接复用），无 internal 依赖。启动时另立设计文档。
+- [ ] D07 PHP SDK（sdk/php）：封装自动生成的 HTTP/JSON（payload base64 自动编解），交付物。启动时另立设计文档。
+- [ ] D08 dispatcher 消费侧接真实消息源：broker Consumer/SubscribeRetry 落地，将 D03 路由消费契约接入真实 MQ。启动时另立设计文档（属 M2 边界，与熔断/去重/重试协同）。
+- [ ] M1 集成验收：真实 RocketMQ 环境下验证 Go/gRPC 与 PHP/HTTP-JSON 两路发布入 MQ 返回 msg_id；含 `-tags rocketmq` 启用 broker 真实实现与收发验证（依赖可解析环境，见 D04 已知遗留）。
